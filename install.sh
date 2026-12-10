@@ -1,6 +1,6 @@
 #!/bin/sh
 # Install ytplay:
-#   curl -fsSL https://raw.githubusercontent.com/nguyenleson-cydas/ytplay/main/install.sh | sh
+#   curl -fsSL https://raw.githubusercontent.com/leson-dev/ytplay/main/install.sh | sh
 # Puts the latest release in ~/.local/bin and, with Homebrew, installs mpv and yt-dlp.
 set -eu
 
@@ -21,7 +21,7 @@ esac
 
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
-curl -fsSL -o "$tmp/ytplay.tar.gz" "https://github.com/nguyenleson-cydas/ytplay/releases/latest/download/ytplay_${os}_${arch}.tar.gz"
+curl -fsSL -o "$tmp/ytplay.tar.gz" "https://github.com/leson-dev/ytplay/releases/latest/download/ytplay_${os}_${arch}.tar.gz"
 tar -xzf "$tmp/ytplay.tar.gz" -C "$tmp"
 mkdir -p "$bindir"
 mv "$tmp/ytplay" "$bindir/ytplay"

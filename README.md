@@ -10,7 +10,7 @@ a song, ytplay queues YouTube's Mix for it and adds more songs as the queue runs
 ## Install
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/nguyenleson-cydas/ytplay/main/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/leson-dev/ytplay/main/install.sh | sh
 ```
 
 Works on macOS and Linux. The script puts `ytplay` in `~/.local/bin`. ytplay needs

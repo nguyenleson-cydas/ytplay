@@ -1,0 +1,30 @@
+# Push a v* tag to publish a release with the binaries install.sh downloads.
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+      - name: Build
+        run: |
+          for target in darwin/amd64 darwin/arm64 linux/amd64 linux/arm64; do
+            name="ytplay_${target%/*}_${target#*/}"
+            GOOS="${target%/*}" GOARCH="${target#*/}" CGO_ENABLED=0 \
+              go build -trimpath -ldflags="-s -w" -o "dist/$name/ytplay" .
+            tar -czf "dist/$name.tar.gz" -C "dist/$name" ytplay
+          done
+      - name: Publish
+        run: gh release create "$GITHUB_REF_NAME" dist/*.tar.gz --generate-notes
+        env:
+          GH_TOKEN: ${{ github.token }}

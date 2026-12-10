@@ -1,0 +1,49 @@
+# ytplay
+
+YouTube music in your terminal. Search, play, and keep listening: when you pick
+a song, ytplay queues YouTube's Mix for it and adds more songs as the queue runs out.
+
+![ytplay demo](demo/demo.gif)
+
+[Watch the demo with sound](demo/demo.mp4)
+
+## Install
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/nguyenleson-cydas/ytplay/main/install.sh | sh
+```
+
+Works on macOS and Linux. The script puts `ytplay` in `~/.local/bin`. ytplay needs
+[mpv](https://mpv.io) and [yt-dlp](https://github.com/yt-dlp/yt-dlp): the script
+installs them with Homebrew if you have it, otherwise install them with your package manager.
+
+## Use
+
+```sh
+ytplay                               # open, then search
+ytplay son tung                      # search right away
+ytplay https://youtu.be/jNQXAC9IVRw  # play a link
+```
+
+| Key | Action |
+| --- | --- |
+| `↑` `↓` or `k` `j` | pick a song |
+| `Enter` | play it |
+| `Space` | pause or resume |
+| `←` `→` | seek 5 seconds |
+| `n` `p` | next or previous song |
+| `Shift+↑` `Shift+↓` or `K` `J` | move a song in the queue |
+| `d` | remove a song from the queue |
+| `/` | search again, the music keeps playing |
+| `Tab` | edit the last search |
+| `Esc` | back to the queue |
+| `q` | quit |
+
+The mouse works too: click a song to play it, click or drag the progress bar to seek,
+scroll the list. On macOS the song also shows in Now Playing, with its artwork and controls.
+
+## Development
+
+- Build from source with Go 1.26: `go install .`
+- Release: push a `v*` tag. GitHub Actions builds the binaries that `install.sh` downloads.
+- Demo video: `uv run demo/build.py` records `demo/demo.tape` with [VHS](https://github.com/charmbracelet/vhs).

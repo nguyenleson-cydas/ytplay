@@ -3,7 +3,14 @@
 YouTube music in your terminal. Search, play, and keep listening: when you pick
 a song, ytplay queues YouTube's Mix for it and adds more songs as the queue runs out.
 
-https://github.com/user-attachments/assets/16018ab0-3230-4222-b14c-d72e538bbf4a
+https://github.com/user-attachments/assets/87c2f503-0757-4389-85e1-ecc66f1a078f
+
+## Why
+
+Music helps with deep work, and YouTube has almost every song. But the YouTube page
+is made to keep you watching: thumbnails, recommendations, one more video. And if you
+work in the terminal, every trip to the browser is a context switch. ytplay keeps only
+the music, in the terminal you already work in: no thumbnails, no feed, no browser tab.
 
 ## Install
 

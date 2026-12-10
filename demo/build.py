@@ -5,18 +5,25 @@
 """Build demo/demo.mp4 and demo/demo.gif from demo/demo.tape.
 
 Records the tape with VHS, puts the terminal on a 1080p background with the
-tape's captions ("#>" lines) and a keycast under it, and adds a soundtrack:
-an original lo-fi loop (nothing to get a copyright claim on) and a key click
-for every keystroke.
+tape's captions ("#>" lines) and a keycast under it, and adds the sound: the
+songs ytplay played, cut and paused and sought exactly as on screen, and a key
+click for every keystroke. mpv plays silently while recording; build.py
+watches what it plays, then downloads those songs and lays them under the
+video.
 
 Run from the repo root:  uv run demo/build.py [--no-record]
 (add --native-tls to uv if your network re-signs TLS).
 --no-record reuses the last recording, to try new captions or sound quickly.
 """
 
+import json
 import re
+import socket
 import subprocess
 import sys
+import tempfile
+import threading
+import time
 import wave
 from functools import cache
 from pathlib import Path
@@ -45,6 +52,9 @@ KEY_FONT = ImageFont.truetype("/System/Library/Fonts/SFNSMono.ttf", 28)
 
 KEYS = {"Enter": "Enter", "Space": "Space", "Escape": "Esc", "Tab": "Tab", "Backspace": "⌫",
         "Up": "↑", "Down": "↓", "Left": "←", "Right": "→"}
+# The lines VHS prints as it runs each tape command.
+VHS_COMMAND = re.compile(r"(Output|Require|Set|Sleep|Type|Hide|Show|Wait|" + "|".join(KEYS) + r")\b")
+VIDEO_ID = re.compile(r"(?:[?&]v=|youtu\.be/)([\w-]{11})")
 
 
 def run(*args, **kw):
@@ -56,42 +66,126 @@ def seconds(s):
     return float(n) / (1000 if unit == "ms" else 1)
 
 
-def timeline():
-    """Replay the tape's timing: captions, keystrokes and how long the video is.
-    A keystroke is (time, keycap label), with no label for words typed into the
-    app or shell: they are on screen already."""
-    t, shown, speed = 0.0, True, 0.05
-    captions, keys = [], []
+def record():
+    """Record the tape. Returns, in wall-clock seconds, when VHS ran each
+    command and what mpv played meanwhile."""
+    log = {"vhs": [], "mpv": []}
+    threading.Thread(target=watch_mpv, args=(log["mpv"], time.time()), daemon=True).start()
+    vhs = subprocess.Popen(["vhs", TAPE], cwd=DEMO.parent,  # the tape's paths start at the repo root
+                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    for line in vhs.stdout:  # VHS prints each command as it starts it
+        log["vhs"].append((time.time(), line.rstrip("\n")))
+    if vhs.wait():
+        sys.exit("vhs failed:\n" + "\n".join(line for _, line in log["vhs"][-5:]))
+    (BUILD / "timing.json").write_text(json.dumps(log))
+    return log
+
+
+def watch_mpv(events, since):
+    """Log what ytplay's mpv plays, as a second client on its IPC socket: the
+    socket ytplay makes in the temp folder once the tape starts it."""
+    tmp = Path(tempfile.gettempdir())
+    while True:
+        for path in tmp.glob("ytplay-*.sock"):
+            try:
+                if path.stat().st_mtime < since:
+                    continue
+                conn = socket.socket(socket.AF_UNIX)
+                conn.connect(str(path))
+            except OSError:
+                continue
+            for i, name in enumerate(("path", "time-pos", "pause")):
+                conn.sendall(json.dumps({"command": ["observe_property", i + 1, name]}).encode() + b"\n")
+            for line in conn.makefile(encoding="utf-8"):
+                msg = json.loads(line)
+                if msg.get("event") == "property-change":
+                    events.append((time.time(), msg["name"], msg.get("data")))
+            return
+        time.sleep(0.05)
+
+
+def timeline(vhs_log):
+    """The tape's run, from VHS's log: the stretches of wall-clock time the
+    video shows, and the captions and keystrokes as (wall time, text). A
+    keystroke has no label for words typed into the app or shell: they are on
+    screen already."""
+    ran = [t for t, line in vhs_log if VHS_COMMAND.match(line)]
+    end = next(t for t, line in vhs_log if line.startswith("Creating"))  # printed once the tape is done
+    tape, caption = [], None
     for line in TAPE.read_text().splitlines():
         line = line.strip()
         if line.startswith("#>"):
-            captions.append((t, line[2:].strip()))
-            continue
-        if not line or line.startswith("#"):
-            continue
+            caption = line[2:].strip()
+        elif line and not line.startswith("#"):
+            tape.append((line, caption))
+            caption = None
+    if len(ran) != len(tape):
+        sys.exit(f"VHS ran {len(ran)} commands but the tape has {len(tape)}: see {BUILD / 'timing.json'}")
+
+    shown, captions, keys = [], [], []
+    speed, showing = 0.05, None  # the tape starts hidden
+    for t, (line, caption) in zip(ran, tape):
         cmd, _, arg = line.partition(" ")
         name, _, at = cmd.partition("@")
         step = seconds(at) if at else speed
+        if caption:
+            captions.append((t, caption))
         if name == "Set" and arg.startswith("TypingSpeed"):
             speed = seconds(arg.split()[1])
-        elif name in ("Hide", "Show"):
-            shown = name == "Show"
-        elif not shown:
-            continue
-        elif name.startswith("Wait"):
-            sys.exit(f"{TAPE}: a Wait must be hidden, or the timing is unknown: {line}")
-        elif name == "Sleep":
-            t += seconds(arg)
+        elif name == "Hide" and showing is not None:
+            shown.append((showing, t))
+            showing = None
+        elif name == "Show":
+            showing = t
         elif name == "Type":
             text = arg.strip('"')
-            for ch in text:
-                keys.append((t, ch if len(text) <= 2 else None))
-                t += step
+            keys += [(t + i * step, ch if len(text) <= 2 else None) for i, ch in enumerate(text)]
         elif name in KEYS:
-            for _ in range(int(arg or 1)):
-                keys.append((t, KEYS[name]))
-                t += step
-    return captions, keys, t
+            keys += [(t + i * step, KEYS[name]) for i in range(int(arg or 1))]
+    if showing is not None:
+        shown.append((showing, end))
+    return shown, captions, keys
+
+
+def video_clock(shown):
+    """Maps wall-clock time to time in the video, which plays the shown stretches end to end."""
+    def video(w):
+        before = 0.0
+        for s, e in shown:
+            if w < e:
+                return before + max(w - s, 0)
+            before += e - s
+        return before
+    return video
+
+
+def played(mpv_log):
+    """What mpv played, as runs of one song at a steady pace: (video id, start,
+    end, offset) in wall-clock time, the song being at second w - offset at w."""
+    runs, cur, path, paused = [], None, None, False
+
+    def stop(t):
+        nonlocal cur
+        if cur:
+            runs.append((cur[0], cur[1], t, float(np.median(cur[2]))))
+            cur = None
+
+    for t, name, data in mpv_log:
+        if name == "path":
+            stop(t)
+            path = data
+        elif name == "pause":
+            paused = data
+            stop(t)
+        elif name == "time-pos":
+            vid = VIDEO_ID.search(path or "")
+            if data is None or paused or not vid or cur and abs(t - data - cur[2][-1]) > 0.25:  # a seek
+                stop(t)
+            if data is not None and not paused and vid:
+                cur = cur or [vid[1], t, []]
+                cur[2].append(t - data)
+    stop(mpv_log[-1][0] if mpv_log else 0)
+    return runs
 
 
 def backdrop():
@@ -191,30 +285,8 @@ def bands(captions, keys, frames):
         yield band.tobytes()
 
 
-# Sound: a lo-fi loop at 80 bpm over Dm9 G13 Cmaj9 Am9, with a melody every
-# other four bars, a soft swung beat, vinyl crackle and some room.
-
-BPM, SWING = 80, 0.62
-CHORDS = [(38, [53, 57, 60, 64]), (43, [53, 59, 64, 69]), (36, [52, 55, 59, 62]), (45, [55, 60, 64, 71])]
-MELODY = [  # (beat, MIDI note, beats) for each chord's bar
-    [(0.62, 76, 0.6), (1, 74, 1), (2.62, 72, 1.2)],
-    [(0.62, 74, 1.4), (2.62, 71, 1.2)],
-    [(0, 76, 1.4), (2, 74, 0.6), (2.62, 72, 1.2)],
-    [(0.62, 69, 2.8)],
-]
-
-
-def hz(m):
-    return 440 * 2 ** ((m - 69) / 12)
-
-
 def span(s):
     return np.arange(int(s * SR)) / SR
-
-
-def envelope(t, attack, decay, hold=None, release=0.1):
-    e = (1 - np.exp(-t / attack)) * np.exp(-t / decay)
-    return e if hold is None else e * np.exp(-np.maximum(t - hold, 0) / release)
 
 
 def lowpass(x, cutoff, taps=129):
@@ -222,51 +294,10 @@ def lowpass(x, cutoff, taps=129):
     return np.convolve(x, k / k.sum(), mode="same")
 
 
-def convolve(x, ir):
-    n = 1 << (len(x) + len(ir)).bit_length()
-    return np.fft.irfft(np.fft.rfft(x, n) * np.fft.rfft(ir, n), n)[: len(x)]
-
-
 def place(buf, at, sound):
     i = int(at * SR)
-    sound = sound[: max(0, buf.shape[-1] - i)]
-    buf[..., i : i + len(sound)] += sound
-
-
-def piano(m, beats):  # FM electric piano, two voices a hair apart
-    t, f = span(beats * 60 / BPM + 0.6), hz(m)
-    index = 1.6 * np.exp(-t / 0.3) + 0.2
-    tone = sum(np.sin(2 * np.pi * f * d * t + index * np.sin(2 * np.pi * f * d * t)) for d in (1, 1.004))
-    return tone / 2 * envelope(t, 0.004, 1.2, beats * 60 / BPM, 0.15) * (1 + 0.15 * np.sin(2 * np.pi * 4.5 * t))
-
-
-def bass(m, beats):
-    t, f = span(beats * 60 / BPM + 0.3), hz(m)
-    return (np.sin(2 * np.pi * f * t) + 0.25 * np.sin(4 * np.pi * f * t)) * envelope(t, 0.01, 0.9, beats * 60 / BPM, 0.06)
-
-
-def lead(m, beats):
-    t = span(beats * 60 / BPM + 0.8)
-    vibrato = 1 + 0.003 * np.sin(2 * np.pi * 5 * t) * np.minimum(t / 0.4, 1)
-    p = 2 * np.pi * hz(m) * np.cumsum(vibrato) / SR
-    return (np.sin(p) + 0.2 * np.sin(2 * p) + 0.08 * np.sin(3 * p)) * envelope(t, 0.02, 1.0, beats * 60 / BPM, 0.25)
-
-
-def kick():
-    t = span(0.45)
-    return np.sin(2 * np.pi * np.cumsum(48 + 70 * np.exp(-t / 0.04)) / SR) * np.exp(-t / 0.16)
-
-
-def snare(rng):
-    t = span(0.3)
-    x = rng.normal(size=len(t))
-    return 0.5 * (lowpass(x, 5000) - lowpass(x, 900)) * np.exp(-t / 0.09) + 0.4 * np.sin(2 * np.pi * 185 * t) * np.exp(-t / 0.04)
-
-
-def hat(rng):
-    t = span(0.08)
-    x = rng.normal(size=len(t))
-    return (x - lowpass(x, 7000)) * np.exp(-t / 0.018)
+    sound = sound[..., : max(0, buf.shape[-1] - i)]
+    buf[..., i : i + sound.shape[-1]] += sound
 
 
 def click(rng, heavy):
@@ -277,46 +308,41 @@ def click(rng, heavy):
     return (0.5 * tick + 0.6 * thock) * rng.uniform(0.75, 1) * (1.3 if heavy else 1)
 
 
-def music(n, rng):
-    beat = 60 / BPM
-    song, drums = np.zeros(n), np.zeros(n)
-    for b in range(int(n / SR / (4 * beat)) + 1):
-        t0 = b * 4 * beat
-        root, chord = CHORDS[b % 4]
-        for i, m in enumerate(chord):  # strummed, then hit again on the swung "and" of 3
-            place(song, t0 + 0.012 * i, 0.11 * piano(m, 2.4))
-            place(song, t0 + (2 + SWING) * beat + 0.01 * i, 0.07 * piano(m, 1.2))
-        place(song, t0, 0.35 * bass(root, 1.8))
-        place(song, t0 + (2 + SWING) * beat, 0.28 * bass(root, 1.2))
-        if b >= 1:  # the beat comes in on the second bar
-            place(drums, t0, 0.7 * kick())
-            place(drums, t0 + (2 + SWING) * beat, 0.55 * kick())
-            for s in (1, 3):
-                place(drums, t0 + s * beat, 0.35 * snare(rng))
-            for e in range(8):
-                place(drums, t0 + (e // 2 + SWING * (e % 2)) * beat, (0.10 if e % 2 else 0.14) * hat(rng))
-        if b % 8 >= 4:
-            for at, m, beats in MELODY[b % 4]:
-                place(song, t0 + at * beat, 0.16 * lead(m, beats))
-    song = lowpass(song, 4500) + drums  # muffled keys, crisp hats
-    song += lowpass((rng.random(n) < 3 / SR) * rng.uniform(-0.5, 0.5, n), 2500)
-    song += 0.004 * lowpass(rng.normal(size=n), 3000)
-    t = span(1.8)
-    room = [convolve(song, lowpass(rng.normal(size=len(t)), 3500) * np.exp(-t / 0.4)) for _ in range(2)]
-    return np.stack([song + 0.3 * r * np.abs(song).max() / np.abs(r).max() for r in room])
+@cache
+def song(vid):
+    """A song's audio as stereo samples: the stream mpv played, kept in build/songs."""
+    pcm = BUILD / "songs" / f"{vid}.f32"
+    if not pcm.exists():
+        pcm.parent.mkdir(exist_ok=True)
+        dl = subprocess.Popen(["yt-dlp", "-q", "--no-warnings", "-f", "bestaudio/best", "-o", "-",
+                               f"https://www.youtube.com/watch?v={vid}"], stdout=subprocess.PIPE)
+        run("ffmpeg", "-loglevel", "error", "-y", "-i", "pipe:", "-f", "f32le", "-ac", "2", "-ar", SR, pcm,
+            stdin=dl.stdout)
+        if dl.wait():
+            pcm.unlink(missing_ok=True)
+            sys.exit(f"yt-dlp could not download {vid}")
+    return np.fromfile(pcm, "<f4").reshape(-1, 2).T
 
 
-def soundtrack(keys, length):
+def soundtrack(runs, keys, shown, video, length):
+    mix = np.zeros((2, int(length * SR)))
+    for vid, start, end, offset in runs:
+        pcm = song(vid)
+        for s, e in shown:
+            a, b = max(start, s), min(end, e)
+            src = round((a - offset) * SR)
+            if b <= a or src < 0:
+                continue
+            chunk = pcm[:, src : src + round((b - a) * SR)]
+            i = np.arange(chunk.shape[-1])
+            ramp = np.minimum(1, np.minimum(i + 1, len(i) - i) / (0.01 * SR))  # 10 ms, so cuts do not click
+            place(mix, video(a), 0.8 * chunk * ramp)
     rng = np.random.default_rng(1)
-    n = int(length * SR)
-    song = music(n, rng)
-    clicks = np.zeros(n)
     for at, label in keys:
-        place(clicks, at, click(rng, label in ("Space", "Enter")))
-    mix = 0.55 * song / np.abs(song).max() + 0.5 * clicks / np.abs(clicks).max()
-    i = np.arange(n)
-    mix *= np.minimum(1, np.minimum(i / (0.5 * SR), (n - i) / (2.5 * SR)))
-    mix *= 0.9 / np.abs(mix).max()
+        place(mix, at, 0.25 * click(rng, label in ("Space", "Enter")))
+    i = np.arange(mix.shape[-1])
+    mix *= np.minimum(1, np.minimum(i / (0.3 * SR), (len(i) - i) / (2.5 * SR)))
+    mix *= min(1, 0.95 / np.abs(mix).max())
     path = BUILD / "sound.wav"
     with wave.open(str(path), "wb") as f:
         f.setnchannels(2)
@@ -330,18 +356,19 @@ def main():
     BUILD.mkdir(exist_ok=True)
     bg, mask = backdrop()
     raw = BUILD / "raw.mp4"
-    if "--no-record" not in sys.argv:
-        run("vhs", "-q", TAPE, cwd=DEMO.parent)  # the tape's paths start at the repo root
-    length = float(run("ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0",
+    log = json.loads((BUILD / "timing.json").read_text()) if "--no-record" in sys.argv else record()
+    shown, captions, keys = timeline(log["vhs"])
+    video = video_clock(shown)
+    keys = [(video(t), label) for t, label in keys if any(s <= t < e for s, e in shown)]
+    captions = [(video(t), text) for t, text in captions]
+    length = video(float("inf"))
+    # VHS draws frames a bit slower than real time, so its video is a few
+    # percent short: stretch it back to real time, where the sound is.
+    frames = float(run("ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0",
                        raw, capture_output=True, text=True).stdout)
-    captions, keys, shown = timeline()
-    # VHS draws frames a bit slower than real time, so the recording runs a few
-    # percent shorter than the tape, evenly: stretch the tape's times to fit.
-    scale = length / shown
-    captions = [(t * scale, text) for t, text in captions]
-    keys = [(t * scale, label) for t, label in keys]
-    print(f"tape {shown:.2f}s, recording {length:.2f}s")
-    sound = soundtrack(keys, length)
+    print(f"shown {length:.2f}s, recording {frames:.2f}s")
+    runs = played(log["mpv"])
+    sound = soundtrack(runs, keys, shown, video, length)
 
     out = DEMO / "demo.mp4"
     ffmpeg = subprocess.Popen([str(a) for a in [
@@ -352,7 +379,8 @@ def main():
         "-i", sound,
         "-loop", "1", "-framerate", FPS, "-i", mask,
         "-filter_complex",
-        f"[1]crop={RIGHT - LEFT}:{BOTTOM - TOP}:48:48[win];[4]format=gray[m];[win][m]alphamerge[w];"
+        f"[1]setpts=PTS*{length / frames},fps={FPS},crop={RIGHT - LEFT}:{BOTTOM - TOP}:48:48[win];"
+        f"[4]format=gray[m];[win][m]alphamerge[w];"
         f"[0][w]overlay={LEFT}:{TOP}:shortest=1[v];"
         f"[v][2]overlay=0:{BOTTOM}:shortest=1,format=yuv420p[out]",
         "-map", "[out]", "-map", "3:a", "-c:v", "libx264", "-crf", "18", "-preset", "slow",

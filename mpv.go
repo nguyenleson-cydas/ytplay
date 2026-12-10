@@ -49,6 +49,9 @@ func startPlayer() (*player, error) {
 		return nil, err
 	}
 	script := filepath.Join(dir, "ytplay.lua")
+	if err := os.MkdirAll(dir, 0o755); err != nil { // ~/.cache is missing on a fresh Linux
+		return nil, err
+	}
 	if err := os.WriteFile(script, mpvScript, 0o644); err != nil {
 		return nil, err
 	}

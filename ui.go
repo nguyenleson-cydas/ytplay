@@ -22,14 +22,21 @@ var (
 )
 
 // Screen rows the mouse handler needs. View draws: the player box (rows 0-5,
-// bar on its 4th line), a blank row, the search row, a blank row, the results.
+// bar on its 4th line), a blank row, the header row (search box or queue
+// title), a blank row, the list (results or queue), a blank row, the help row.
 const (
-	barRow     = 4
-	searchRow  = 7
-	resultsRow = 9
+	barRow    = 4
+	headerRow = 7
+	listRow   = 9
 )
 
 type startMsg struct{}
+
+// queueItem is one entry of mpv's playlist.
+type queueItem struct {
+	Title    string `json:"title"`
+	Filename string `json:"filename"`
+}
 
 type searchDone struct {
 	query   string
@@ -38,12 +45,17 @@ type searchDone struct {
 }
 
 type model struct {
-	p     *player
-	arg   string // command-line words or URL, handled at start
-	input textinput.Model
-	spin  spinner.Model
-	width int
-	fatal string
+	p      *player
+	arg    string // command-line words or URL, handled at start
+	input  textinput.Model
+	spin   spinner.Model
+	width  int
+	height int
+	fatal  string
+
+	showQueue bool // the queue replaces search and results until / is pressed
+	queue     []queueItem
+	qcursor   int
 
 	query     string
 	results   []result
@@ -68,7 +80,7 @@ func newModel(p *player, arg string) model {
 	in := textinput.New()
 	in.Prompt = "Search: "
 	in.Placeholder = "song, artist or YouTube link"
-	return model{p: p, arg: arg, input: in, width: 80, idle: true,
+	return model{p: p, arg: arg, input: in, width: 80, height: 24, idle: true,
 		spin: spinner.New(spinner.WithSpinner(spinner.MiniDot), spinner.WithStyle(accent))}
 }
 
@@ -85,6 +97,7 @@ func (m model) submit(q string) (model, tea.Cmd) {
 	m.input.Blur()
 	if isURL(q) {
 		m.p.play(q)
+		m.showQueue = true
 		return m, nil
 	}
 	m.query, m.searching, m.searchErr = q, true, ""
@@ -106,7 +119,7 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m.submit(m.arg)
 
 	case tea.WindowSizeMsg:
-		m.width = msg.Width
+		m.width, m.height = msg.Width, msg.Height
 		m.input.SetWidth(msg.Width - 2 - len(m.input.Prompt))
 
 	case searchDone:
@@ -154,6 +167,14 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case tea.MouseClickMsg:
 		return m.click(msg.Mouse())
 
+	case tea.MouseWheelMsg:
+		switch msg.Mouse().Button {
+		case tea.MouseWheelUp:
+			m = m.move(-1)
+		case tea.MouseWheelDown:
+			m = m.move(1)
+		}
+
 	case tea.MouseMotionMsg:
 		if m.dragging {
 			m.dragFrac = m.barFrac(msg.Mouse().X)
@@ -192,6 +213,10 @@ func (m *model) setProp(name string, data json.RawMessage) {
 		json.Unmarshal(data, &m.artist)
 	case "playlist-pos-1":
 		json.Unmarshal(data, &m.plPos)
+		m.qcursor = max(m.plPos-1, 0) // keep the playing song in view
+	case "playlist":
+		m.queue = nil
+		json.Unmarshal(data, &m.queue)
 	case "playlist-count":
 		json.Unmarshal(data, &m.plCount)
 	case "idle-active":
@@ -208,7 +233,11 @@ func (m model) key(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		switch k {
 		case "enter":
 			return m.submit(m.input.Value())
-		case "esc", "tab", "down":
+		case "esc": // cancel: back to the queue if there is one
+			m.input.Blur()
+			m.showQueue = len(m.queue) > 0
+			return m, nil
+		case "tab", "down":
 			m.input.Blur()
 			return m, nil
 		}
@@ -220,17 +249,23 @@ func (m model) key(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	case "q":
 		return m, tea.Quit
 	case "/": // new search
+		m.showQueue = false
 		m.input.Reset()
 		return m, m.input.Focus()
 	case "tab": // edit the last search
+		m.showQueue = false
 		m.input.CursorEnd()
 		return m, m.input.Focus()
+	case "esc":
+		m.showQueue = len(m.queue) > 0
 	case "up", "k":
-		m.cursor = max(m.cursor-1, 0)
+		m = m.move(-1)
 	case "down", "j":
-		m.cursor = min(m.cursor+1, len(m.results)-1)
+		m = m.move(1)
 	case "enter":
-		if len(m.results) > 0 && !m.searching {
+		if m.showQueue && len(m.queue) > 0 {
+			m.p.playIndex(m.qcursor)
+		} else if !m.showQueue && len(m.results) > 0 && !m.searching {
 			m = m.playResult(m.cursor)
 		}
 	case "space":
@@ -257,19 +292,57 @@ func (m model) click(mo tea.Mouse) (tea.Model, tea.Cmd) {
 		m.dragging, m.dragFrac = true, m.barFrac(mo.X)
 	case mo.Y == barRow && mo.X < x0: // play/pause icon and time
 		m.p.send("cycle", "pause")
-	case mo.Y == searchRow:
+	case mo.Y == headerRow: // the search box, or the queue title: open the search
+		m.showQueue = false
 		return m, m.input.Focus()
-	case !m.searching && mo.Y >= resultsRow && mo.Y < resultsRow+len(m.results):
-		m.input.Blur()
-		m = m.playResult(mo.Y - resultsRow)
+	case mo.Y >= listRow && mo.Y < listRow+m.listRows():
+		n, cursor := m.listLen()
+		i := m.listOffset(n, cursor) + mo.Y - listRow
+		switch {
+		case i >= n:
+		case m.showQueue:
+			m.p.playIndex(i)
+		case !m.searching:
+			m.input.Blur()
+			m = m.playResult(i)
+		}
 	}
 	return m, nil
 }
 
 func (m model) playResult(i int) model {
-	m.cursor, m.pending = i, m.results[i].title
+	m.cursor, m.pending, m.showQueue = i, m.results[i].title, true
 	m.p.play(watchURL(m.results[i].id))
 	return m
+}
+
+// move moves the cursor of the list on screen.
+func (m model) move(d int) model {
+	if m.showQueue {
+		m.qcursor = min(max(m.qcursor+d, 0), max(len(m.queue)-1, 0))
+	} else {
+		m.cursor = min(max(m.cursor+d, 0), max(len(m.results)-1, 0))
+	}
+	return m
+}
+
+// listRows is how many list rows fit between the header and the help row.
+func (m model) listRows() int { return max(m.height-listRow-2, 1) }
+
+// listLen returns the length and cursor of the list on screen.
+func (m model) listLen() (n, cursor int) {
+	if m.showQueue {
+		return len(m.queue), m.qcursor
+	}
+	if m.searching {
+		return 0, 0
+	}
+	return len(m.results), m.cursor
+}
+
+// listOffset is the first list entry on screen: the cursor stays in the middle when the list scrolls.
+func (m model) listOffset(n, cursor int) int {
+	return max(min(cursor-m.listRows()/2, n-m.listRows()), 0)
 }
 
 // clock formats seconds as m:ss or h:mm:ss.
@@ -340,34 +413,44 @@ func (m model) View() tea.View {
 	var b strings.Builder
 	b.WriteString(box.Width(m.width).Render(strings.Join(lines, "\n")))
 
-	// Search and results.
-	b.WriteString("\n\n " + m.input.View() + "\n\n")
-	switch {
-	case m.searching:
-		b.WriteString(" " + m.spin.View() + faint.Render(fmt.Sprintf(" Searching YouTube for %q…", m.query)))
-	case m.searchErr != "":
-		b.WriteString(" " + errorS.Render(m.searchErr))
-	case len(m.results) == 0:
-		b.WriteString(faint.Render(" Type a song, an artist or a YouTube link, then press Enter."))
-	default:
-		for i, r := range m.results {
-			meta := ansi.Truncate(r.duration+" · "+r.channel, 30, "…")
-			tw := max(m.width-5-lipgloss.Width(meta), 10)
-			name := ansi.Truncate(r.title, tw, "…")
-			name += strings.Repeat(" ", max(tw-lipgloss.Width(name), 0))
-			marker := "  "
-			if i == m.cursor && !m.input.Focused() {
-				marker, name = accent.Render("▸ "), strong.Render(name)
-			}
-			b.WriteString(" " + marker + name + "  " + faint.Render(meta) + "\n")
+	// Header and list: the queue, or the search box and its results.
+	var header string
+	var rows []string
+	n, cursor := m.listLen()
+	if m.showQueue {
+		header = strong.Render("Up next") + faint.Render(fmt.Sprintf(" · %d songs · / to search", len(m.queue)))
+		if m.loading && len(m.queue) <= 1 { // mpv is still expanding the Mix
+			header = strong.Render("Up next") + faint.Render(" · / to search")
+			rows = []string{m.spin.View() + faint.Render(" Loading suggestions…")}
+		}
+	} else {
+		header = m.input.View()
+		switch {
+		case m.searching:
+			rows = []string{m.spin.View() + faint.Render(fmt.Sprintf(" Searching YouTube for %q…", m.query))}
+		case m.searchErr != "":
+			rows = []string{errorS.Render(m.searchErr)}
+		case len(m.results) == 0:
+			rows = []string{faint.Render("Type a song, an artist or a YouTube link, then press Enter.")}
 		}
 	}
+	if rows == nil {
+		off := m.listOffset(n, cursor)
+		for i := off; i < min(n, off+m.listRows()); i++ {
+			rows = append(rows, m.listRow(i, i == cursor))
+		}
+	}
+	rows = append(rows, make([]string, max(m.listRows()-len(rows), 0))...)
 
 	help := "↑↓ pick · enter play · space pause · ←→ seek (or drag the bar) · n/p next/prev · / search · q quit"
-	if m.input.Focused() {
-		help = "enter search · esc back to the list · ctrl+c quit"
+	switch {
+	case m.input.Focused():
+		help = "enter search · esc cancel · ctrl+c quit"
+	case !m.showQueue:
+		help = "↑↓ pick · enter play · / new search · tab edit search · esc back to the queue · q quit"
 	}
-	b.WriteString("\n" + faint.Render(" "+ansi.Truncate(help, m.width-2, "…")))
+	b.WriteString("\n\n " + header + "\n\n " + strings.Join(rows, "\n ") + "\n\n" +
+		faint.Render(" "+ansi.Truncate(help, m.width-2, "…")))
 
 	v := tea.NewView(b.String())
 	v.AltScreen = true
@@ -377,4 +460,40 @@ func (m model) View() tea.View {
 		v.WindowTitle = m.title + " · ytplay"
 	}
 	return v
+}
+
+// listRow renders entry i of the list on screen; cur marks the cursor.
+func (m model) listRow(i int, cur bool) string {
+	marker := "  "
+	if cur && !m.input.Focused() {
+		marker = accent.Render("▸ ")
+	}
+	if m.showQueue {
+		it := m.queue[i]
+		name := it.Title
+		if name == "" {
+			name = it.Filename
+		}
+		playing := ""
+		if i == m.plPos-1 {
+			playing = "  ♪"
+		}
+		name = ansi.Truncate(fmt.Sprintf("%2d  %s", i+1, name), m.width-5-lipgloss.Width(playing), "…") + playing
+		switch {
+		case playing != "":
+			name = accent.Bold(true).Render(name)
+		case cur:
+			name = strong.Render(name)
+		}
+		return marker + name
+	}
+	r := m.results[i]
+	meta := ansi.Truncate(r.duration+" · "+r.channel, 30, "…")
+	tw := max(m.width-5-lipgloss.Width(meta), 10)
+	name := ansi.Truncate(r.title, tw, "…")
+	name += strings.Repeat(" ", max(tw-lipgloss.Width(name), 0))
+	if cur && !m.input.Focused() {
+		name = strong.Render(name)
+	}
+	return marker + name + "  " + faint.Render(meta)
 }

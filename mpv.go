@@ -41,7 +41,7 @@ type mpvExited struct{}
 
 // observed are the mpv properties the UI shows; mpv sends an event on every change.
 var observed = []string{"time-pos", "duration", "pause", "media-title",
-	"metadata/by-key/artist", "playlist-pos-1", "playlist-count", "idle-active"}
+	"metadata/by-key/artist", "playlist-pos-1", "playlist-count", "idle-active", "playlist"}
 
 func startPlayer() (*player, error) {
 	dir, err := os.UserCacheDir()
@@ -123,6 +123,12 @@ func (p *player) play(url string) {
 	p.send("set_property", "ytdl-raw-options", opts)
 	p.send("loadfile", url, "replace")
 	p.send("set_property", "pause", false) // a song picked while paused should play
+}
+
+// playIndex jumps to entry i (0-based) of the queue.
+func (p *player) playIndex(i int) {
+	p.send("playlist-play-index", i)
+	p.send("set_property", "pause", false)
 }
 
 func (p *player) close() {

@@ -33,8 +33,17 @@ type result struct{ id, duration, channel, title string }
 
 // search returns the top 10 YouTube results for query.
 func search(query string) ([]result, error) {
-	out, err := exec.Command("yt-dlp", "--flat-playlist",
-		"--print", "%(id)s\t%(duration_string|live)s\t%(channel,uploader|)s\t%(title)s", "ytsearch10:"+query).Output()
+	results, err := ytList("ytsearch10:" + query)
+	if err == nil && len(results) == 0 {
+		err = fmt.Errorf("no results for %q", query)
+	}
+	return results, err
+}
+
+// ytList lists up to 50 videos of a YouTube search, playlist or Mix.
+func ytList(target string) ([]result, error) {
+	out, err := exec.Command("yt-dlp", "--flat-playlist", "-I", ":50",
+		"--print", "%(id)s\t%(duration_string|live)s\t%(channel,uploader|)s\t%(title)s", target).Output()
 	if err != nil {
 		var exit *exec.ExitError
 		if errors.As(err, &exit) && len(exit.Stderr) > 0 {
@@ -48,9 +57,6 @@ func search(query string) ([]result, error) {
 		if f := strings.SplitN(line, "\t", 4); len(f) == 4 {
 			results = append(results, result{f[0], f[1], strings.TrimSpace(f[2]), f[3]})
 		}
-	}
-	if len(results) == 0 {
-		return nil, fmt.Errorf("no results for %q", query)
 	}
 	return results, nil
 }

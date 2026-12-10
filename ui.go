@@ -34,8 +34,15 @@ type startMsg struct{}
 
 // queueItem is one entry of mpv's playlist.
 type queueItem struct {
+	ID       int    `json:"id"`
 	Title    string `json:"title"`
 	Filename string `json:"filename"`
+	Current  bool   `json:"current"` // the song playing or loading
+}
+
+type refillDone struct {
+	results []result
+	err     error
 }
 
 type searchDone struct {
@@ -56,6 +63,9 @@ type model struct {
 	showQueue bool // the queue replaces search and results until / is pressed
 	queue     []queueItem
 	qcursor   int
+	playingID int             // queue entry that last started, so the cursor follows new songs only
+	seen      map[string]bool // video ids queued this session, so refills only add new songs
+	refilling bool
 
 	query     string
 	results   []result
@@ -80,7 +90,7 @@ func newModel(p *player, arg string) model {
 	in := textinput.New()
 	in.Prompt = "Search: "
 	in.Placeholder = "song, artist or YouTube link"
-	return model{p: p, arg: arg, input: in, width: 80, height: 24, idle: true,
+	return model{p: p, arg: arg, input: in, width: 80, height: 24, idle: true, seen: map[string]bool{},
 		spin: spinner.New(spinner.WithSpinner(spinner.MiniDot), spinner.WithStyle(accent))}
 }
 
@@ -137,6 +147,9 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		switch msg.Event {
 		case "property-change":
 			m.setProp(msg.Name, msg.Data)
+			if msg.Name == "playlist" {
+				return m, tea.Batch(m.p.next(), m.refill())
+			}
 		case "start-file":
 			m.loading, m.playErr, m.pos, m.dur = true, "", 0, 0
 		case "file-loaded":
@@ -151,6 +164,19 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 		}
 		return m, m.p.next()
+
+	case refillDone: // on error, the next song change tries again
+		m.refilling = false
+		var fresh []result
+		for _, r := range msg.results {
+			if !m.seen[r.id] {
+				m.seen[r.id] = true
+				fresh = append(fresh, r)
+			}
+		}
+		if len(fresh) > 0 {
+			m.p.appendSongs(fresh)
+		}
 
 	case mpvExited:
 		m.fatal = "mpv stopped unexpectedly"
@@ -213,10 +239,15 @@ func (m *model) setProp(name string, data json.RawMessage) {
 		json.Unmarshal(data, &m.artist)
 	case "playlist-pos-1":
 		json.Unmarshal(data, &m.plPos)
-		m.qcursor = max(m.plPos-1, 0) // keep the playing song in view
 	case "playlist":
 		m.queue = nil
 		json.Unmarshal(data, &m.queue)
+		for i, it := range m.queue {
+			if it.Current && it.ID != m.playingID { // a new song started: keep it in view
+				m.playingID, m.qcursor = it.ID, i
+			}
+		}
+		m.qcursor = min(m.qcursor, max(len(m.queue)-1, 0))
 	case "playlist-count":
 		json.Unmarshal(data, &m.plCount)
 	case "idle-active":
@@ -274,6 +305,20 @@ func (m model) key(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		m.p.send("seek", -5)
 	case "right":
 		m.p.send("seek", 5)
+	case "d", "backspace", "delete":
+		if m.showQueue && len(m.queue) > 0 {
+			m.p.send("playlist-remove", m.qcursor)
+		}
+	case "shift+up", "K":
+		if m.showQueue && m.qcursor > 0 {
+			m.p.send("playlist-move", m.qcursor, m.qcursor-1)
+			m.qcursor--
+		}
+	case "shift+down", "J":
+		if m.showQueue && m.qcursor < len(m.queue)-1 {
+			m.p.send("playlist-move", m.qcursor, m.qcursor+2) // mpv moves the entry in front of index2
+			m.qcursor++
+		}
 	case "n", ">":
 		m.p.send("playlist-next")
 	case "p", "<":
@@ -314,6 +359,33 @@ func (m model) playResult(i int) model {
 	m.cursor, m.pending, m.showQueue = i, m.results[i].title, true
 	m.p.play(watchURL(m.results[i].id))
 	return m
+}
+
+// refill fetches the Mix of the last queued song when at most 5 songs are
+// left, so the music goes on like YouTube's autoplay.
+func (m *model) refill() tea.Cmd {
+	cur := -1
+	for i, it := range m.queue {
+		if id := videoID.FindStringSubmatch(it.Filename); id != nil {
+			m.seen[id[1]] = true
+		}
+		if it.Current {
+			cur = i
+		}
+	}
+	if m.refilling || cur < 0 || cur < len(m.queue)-5 {
+		return nil
+	}
+	last := m.queue[len(m.queue)-1].Filename
+	id := videoID.FindStringSubmatch(last)
+	if id == nil || strings.Contains(last, "list=") { // the Mix link mpv is still expanding
+		return nil
+	}
+	m.refilling = true
+	return func() tea.Msg {
+		r, err := ytList(watchURL(id[1]) + "&list=RD" + id[1])
+		return refillDone{r, err}
+	}
 }
 
 // move moves the cursor of the list on screen.
@@ -419,6 +491,9 @@ func (m model) View() tea.View {
 	n, cursor := m.listLen()
 	if m.showQueue {
 		header = strong.Render("Up next") + faint.Render(fmt.Sprintf(" · %d songs · / to search", len(m.queue)))
+		if m.refilling {
+			header += " " + m.spin.View() + faint.Render(" finding more songs…")
+		}
 		if m.loading && len(m.queue) <= 1 { // mpv is still expanding the Mix
 			header = strong.Render("Up next") + faint.Render(" · / to search")
 			rows = []string{m.spin.View() + faint.Render(" Loading suggestions…")}
@@ -442,7 +517,7 @@ func (m model) View() tea.View {
 	}
 	rows = append(rows, make([]string, max(m.listRows()-len(rows), 0))...)
 
-	help := "↑↓ pick · enter play · space pause · ←→ seek (or drag the bar) · n/p next/prev · / search · q quit"
+	help := "↑↓ pick · ⏎ play · ⇧↑↓ move · d remove · space pause · ←→ seek · n/p skip · / search · q quit"
 	switch {
 	case m.input.Focused():
 		help = "enter search · esc cancel · ctrl+c quit"
@@ -475,7 +550,7 @@ func (m model) listRow(i int, cur bool) string {
 			name = it.Filename
 		}
 		playing := ""
-		if i == m.plPos-1 {
+		if it.Current {
 			playing = "  ♪"
 		}
 		name = ansi.Truncate(fmt.Sprintf("%2d  %s", i+1, name), m.width-5-lipgloss.Width(playing), "…") + playing

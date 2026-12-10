@@ -125,6 +125,16 @@ func (p *player) play(url string) {
 	p.send("set_property", "pause", false) // a song picked while paused should play
 }
 
+// appendSongs adds songs to the end of the queue, with their titles.
+func (p *player) appendSongs(songs []result) {
+	var b strings.Builder
+	b.WriteString("memory://#EXTM3U\n")
+	for _, r := range songs {
+		fmt.Fprintf(&b, "#EXTINF:0,%s\n%s\n", r.title, watchURL(r.id))
+	}
+	p.send("loadlist", b.String(), "append")
+}
+
 // playIndex jumps to entry i (0-based) of the queue.
 func (p *player) playIndex(i int) {
 	p.send("playlist-play-index", i)

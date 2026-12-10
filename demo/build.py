@@ -46,10 +46,6 @@ BAND = H - BOTTOM  # the strip under the window, for captions and keys
 BASE, SURFACE, EDGE = (30, 30, 46), (49, 50, 68), (69, 71, 90)
 TEXT, TEAL, CRUST = (205, 214, 244), (148, 226, 213), (17, 17, 27)
 
-CAPTION_FONT = ImageFont.truetype("/System/Library/Fonts/SFNS.ttf", 34)
-CAPTION_FONT.set_variation_by_name("Semibold")
-KEY_FONT = ImageFont.truetype("/System/Library/Fonts/SFNSMono.ttf", 28)
-
 KEYS = {"Enter": "Enter", "Space": "Space", "Escape": "Esc", "Tab": "Tab", "Backspace": "⌫",
         "Up": "↑", "Down": "↓", "Left": "←", "Right": "→"}
 # The lines VHS prints as it runs each tape command.
@@ -66,18 +62,18 @@ def seconds(s):
     return float(n) / (1000 if unit == "ms" else 1)
 
 
-def record():
-    """Record the tape. Returns, in wall-clock seconds, when VHS ran each
-    command and what mpv played meanwhile."""
+def record(tape, timing):
+    """Record a tape. Returns, in wall-clock seconds, when VHS ran each
+    command and what mpv played meanwhile, and keeps that in timing."""
     log = {"vhs": [], "mpv": []}
     threading.Thread(target=watch_mpv, args=(log["mpv"], time.time()), daemon=True).start()
-    vhs = subprocess.Popen(["vhs", TAPE], cwd=DEMO.parent,  # the tape's paths start at the repo root
+    vhs = subprocess.Popen(["vhs", tape], cwd=DEMO.parent,  # the tape's paths start at the repo root
                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
     for line in vhs.stdout:  # VHS prints each command as it starts it
         log["vhs"].append((time.time(), line.rstrip("\n")))
     if vhs.wait():
         sys.exit("vhs failed:\n" + "\n".join(line for _, line in log["vhs"][-5:]))
-    (BUILD / "timing.json").write_text(json.dumps(log))
+    timing.write_text(json.dumps(log))
     return log
 
 
@@ -104,27 +100,27 @@ def watch_mpv(events, since):
         time.sleep(0.05)
 
 
-def timeline(vhs_log):
+def timeline(tape, vhs_log):
     """The tape's run, from VHS's log: the stretches of wall-clock time the
     video shows, and the captions and keystrokes as (wall time, text). A
     keystroke has no label for words typed into the app or shell: they are on
     screen already."""
     ran = [t for t, line in vhs_log if VHS_COMMAND.match(line)]
     end = next(t for t, line in vhs_log if line.startswith("Creating"))  # printed once the tape is done
-    tape, caption = [], None
-    for line in TAPE.read_text().splitlines():
+    steps, caption = [], None
+    for line in tape.read_text().splitlines():
         line = line.strip()
         if line.startswith("#>"):
             caption = line[2:].strip()
         elif line and not line.startswith("#"):
-            tape.append((line, caption))
+            steps.append((line, caption))
             caption = None
-    if len(ran) != len(tape):
-        sys.exit(f"VHS ran {len(ran)} commands but the tape has {len(tape)}: see {BUILD / 'timing.json'}")
+    if len(ran) != len(steps):
+        sys.exit(f"VHS ran {len(ran)} commands but {tape.name} has {len(steps)}: record it again")
 
     shown, captions, keys = [], [], []
     speed, showing = 0.05, None  # the tape starts hidden
-    for t, (line, caption) in zip(ran, tape):
+    for t, (line, caption) in zip(ran, steps):
         cmd, _, arg = line.partition(" ")
         name, _, at = cmd.partition("@")
         step = seconds(at) if at else speed
@@ -188,48 +184,60 @@ def played(mpv_log):
     return runs
 
 
-def backdrop():
-    """The gradient with the window's shadow on it, and the mask that rounds the
-    window's corners (the tape fills them with the window's own color)."""
-    bg, mask = BUILD / "bg.png", BUILD / "mask.png"
+def backdrop(w, h, box):
+    """A w x h gradient with the shadow of the window at box on it, and the mask
+    that rounds the window's corners (the tape fills them with the window's own color)."""
+    left, top, right, bottom = box
+    bg, mask = BUILD / f"bg-{w}x{h}.png", BUILD / f"mask-{w}x{h}.png"
     run("ffmpeg", "-loglevel", "error", "-y", "-f", "lavfi", "-i",
-        f"gradients=s={W}x{H}:c0=0x7F5AF0:c1=0xFF6AD5:c2=0x2CB1FF:n=3:x0=0:y0=0:x1={W}:y1={H}:speed=0",
+        f"gradients=s={w}x{h}:c0=0x7F5AF0:c1=0xFF6AD5:c2=0x2CB1FF:n=3:x0=0:y0=0:x1={w}:y1={h}:speed=0",
         "-frames:v", "1", bg)
     img = Image.open(bg).convert("RGB")
     shadow = Image.new("L", img.size)
-    ImageDraw.Draw(shadow).rounded_rectangle((LEFT, TOP + 16, RIGHT, BOTTOM + 16), 14, fill=110)
+    ImageDraw.Draw(shadow).rounded_rectangle((left, top + 16, right, bottom + 16), 14, fill=110)
     img.paste(CRUST, (0, 0, *img.size), shadow.filter(ImageFilter.GaussianBlur(24)))
     img.save(bg)
-    big = Image.new("L", ((RIGHT - LEFT) * 4, (BOTTOM - TOP) * 4))  # drawn 4x and scaled down to smooth the curve
+    big = Image.new("L", ((right - left) * 4, (bottom - top) * 4))  # drawn 4x and scaled down to smooth the curve
     ImageDraw.Draw(big).rounded_rectangle((0, 0, big.width - 1, big.height - 1), 14 * 4, fill=255)
-    big.resize((RIGHT - LEFT, BOTTOM - TOP), Image.LANCZOS).save(mask)
+    big.resize((right - left, bottom - top), Image.LANCZOS).save(mask)
     return bg, mask
 
 
 @cache
-def caption_image(text):
-    w = round(CAPTION_FONT.getlength(text)) + 80
-    img = Image.new("RGBA", (w, 72))
+def font(name, size, weight=None):
+    f = ImageFont.truetype(f"/System/Library/Fonts/{name}.ttf", round(size))
+    if weight:
+        f.set_variation_by_name(weight)
+    return f
+
+
+@cache
+def caption_image(text, s=1):  # s scales it
+    f = font("SFNS", 34 * s, "Semibold")
+    w, h = round(f.getlength(text) + 80 * s), round(72 * s)
+    img = Image.new("RGBA", (w, h))
     d = ImageDraw.Draw(img)
-    d.rounded_rectangle((0, 0, w - 1, 71), 18, fill=BASE + (235,), outline=EDGE)
-    d.rounded_rectangle((22, 22, 26, 49), 2, fill=TEAL)
-    d.text((44, 36), text, font=CAPTION_FONT, fill=TEXT, anchor="lm")
+    d.rounded_rectangle((0, 0, w - 1, h - 1), 18 * s, fill=BASE + (235,), outline=EDGE)
+    d.rounded_rectangle((22 * s, 22 * s, 26 * s, h - 23 * s), 2 * s, fill=TEAL)
+    d.text((44 * s, h / 2), text, font=f, fill=TEXT, anchor="lm")
     return img
 
 
 @cache
-def keys_image(caps, lit):
+def keys_image(caps, lit, s=1):
+    f = font("SFNSMono", 28 * s)
     labels = [label if n == 1 else f"{label} ×{n}" for label, n in caps]
-    widths = [max(64, round(KEY_FONT.getlength(label)) + 40) for label in labels]
-    img = Image.new("RGBA", (sum(widths) + 10 * (len(widths) - 1), 68))
+    widths = [max(round(64 * s), round(f.getlength(label) + 40 * s)) for label in labels]
+    gap = round(10 * s)
+    img = Image.new("RGBA", (sum(widths) + gap * (len(widths) - 1), round(68 * s)))
     d = ImageDraw.Draw(img)
     x = 0
     for i, (label, w) in enumerate(zip(labels, widths)):
         hot = lit and i == len(labels) - 1
-        d.rounded_rectangle((x, 6, x + w - 1, 67), 12, fill=CRUST)  # the key's side
-        d.rounded_rectangle((x, 0, x + w - 1, 61), 12, fill=TEAL if hot else SURFACE, outline=EDGE)
-        d.text((x + w / 2, 31), label, font=KEY_FONT, fill=CRUST if hot else TEXT, anchor="mm")
-        x += w + 10
+        d.rounded_rectangle((x, 6 * s, x + w - 1, 67 * s), 12 * s, fill=CRUST)  # the key's side
+        d.rounded_rectangle((x, 0, x + w - 1, 61 * s), 12 * s, fill=TEAL if hot else SURFACE, outline=EDGE)
+        d.text((x + w / 2, 31 * s), label, font=f, fill=CRUST if hot else TEXT, anchor="mm")
+        x += w + gap
     return img
 
 
@@ -263,25 +271,32 @@ def faded(img, alpha):
     return out
 
 
+def caption_at(captions, now, s=1):
+    """The caption showing at now, faded in or out, and how far below its place
+    it still is: it rises into place."""
+    current = [j for j, (t, _) in enumerate(captions) if t <= now]
+    if not current:
+        return None
+    j = current[-1]
+    start, text = captions[j]
+    end = captions[j + 1][0] if j + 1 < len(captions) else float("inf")
+    rise = min(1, (now - start) / 0.3)
+    return faded(caption_image(text, s), min(rise, (end - now) / 0.2)), round((1 - rise) ** 2 * 14 * s)
+
+
 def bands(captions, keys, frames):
     """The strip under the window, frame by frame, as raw RGBA."""
     keys = [k for k in keys if k[1]]
     for i in range(frames):
         now = i / FPS
         band = Image.new("RGBA", (W, BAND))
-        current = [j for j, (t, _) in enumerate(captions) if t <= now]
-        if current:
-            j = current[-1]
-            start, text = captions[j]
-            end = captions[j + 1][0] if j + 1 < len(captions) else float("inf")
-            rise = min(1, (now - start) / 0.3)
-            img = caption_image(text)
-            y = (BAND - img.height) // 2 + round((1 - rise) ** 2 * 14)
-            band.alpha_composite(faded(img, min(rise, (end - now) / 0.2)), (LEFT, y))
+        if caption := caption_at(captions, now):
+            img, below = caption
+            band.alpha_composite(img, (LEFT, (BAND - img.height) // 2 + below))
         if cast := keycast(keys, now):
             caps, lit, alpha = cast
-            img = keys_image(caps, lit)
-            band.alpha_composite(faded(img, alpha), (RIGHT - img.width, (BAND - img.height) // 2))
+            img = faded(keys_image(caps, lit), alpha)
+            band.alpha_composite(img, (RIGHT - img.width, (BAND - img.height) // 2))
         yield band.tobytes()
 
 
@@ -354,10 +369,10 @@ def soundtrack(runs, keys, shown, video, length):
 
 def main():
     BUILD.mkdir(exist_ok=True)
-    bg, mask = backdrop()
-    raw = BUILD / "raw.mp4"
-    log = json.loads((BUILD / "timing.json").read_text()) if "--no-record" in sys.argv else record()
-    shown, captions, keys = timeline(log["vhs"])
+    bg, mask = backdrop(W, H, (LEFT, TOP, RIGHT, BOTTOM))
+    raw, timing = BUILD / "raw.mp4", BUILD / "timing.json"
+    log = json.loads(timing.read_text()) if "--no-record" in sys.argv else record(TAPE, timing)
+    shown, captions, keys = timeline(TAPE, log["vhs"])
     video = video_clock(shown)
     keys = [(video(t), label) for t, label in keys if any(s <= t < e for s, e in shown)]
     captions = [(video(t), text) for t, text in captions]

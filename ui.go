@@ -545,6 +545,11 @@ func (m model) View() tea.View {
 		}
 	}
 	rows = append(rows, make([]string, max(m.listRows()-len(rows), 0))...)
+	// A line wider than the terminal wraps and moves the rows the mouse handler counts on.
+	header = ansi.Truncate(header, m.width-2, "…")
+	for i, r := range rows {
+		rows[i] = ansi.Truncate(r, m.width-2, "…")
+	}
 
 	help := "↑↓ pick · ⏎ play · ⇧↑↓ move · d remove · l lyrics · space pause · ←→ seek · n/p skip · / search · q quit"
 	switch {

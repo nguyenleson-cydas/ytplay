@@ -54,5 +54,7 @@ they are timed to the song, the line being sung lights up.
 ## Development
 
 - Build from source with Go 1.26: `go install .`
+- Test: `go test ./...`. The tests stand in for yt-dlp, mpv and the web, so they run offline;
+  one also starts the real mpv when it is installed.
 - Release: push a `v*` tag. GitHub Actions builds the binaries that `install.sh` downloads.
 - Demo video: `uv run demo/build.py` records `demo/demo.tape` with [VHS](https://github.com/charmbracelet/vhs).

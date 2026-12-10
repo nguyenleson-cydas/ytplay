@@ -16,6 +16,8 @@ jobs:
       - uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
+      - name: Test
+        run: go test ./...
       - name: Build
         run: |
           for target in darwin/amd64 darwin/arm64 linux/amd64 linux/arm64; do

@@ -1,0 +1,28 @@
+# Run the tests on every push to main and every pull request.
+name: test
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    strategy:
+      matrix:
+        os: [ubuntu-latest, macos-latest] # the two systems ytplay is released for
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+      - name: Install mpv, for the test that starts it
+        run: |
+          if [ "$RUNNER_OS" = Linux ]; then
+            sudo apt-get update && sudo apt-get install -y mpv
+          else
+            brew install mpv
+          fi
+      - run: go vet ./...
+      - run: go test -race -v ./... # -v lists each test, so a skipped mpv test shows

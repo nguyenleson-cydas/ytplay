@@ -3,9 +3,7 @@
 YouTube music in your terminal. Search, play, and keep listening: when you pick
 a song, ytplay queues YouTube's Mix for it and adds more songs as the queue runs out.
 
-![ytplay demo](demo/demo.gif)
-
-[Watch the demo with sound](demo/demo.mp4)
+https://github.com/user-attachments/assets/16018ab0-3230-4222-b14c-d72e538bbf4a
 
 ## Install
 

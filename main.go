@@ -1,5 +1,6 @@
 // ytplay is a terminal YouTube music player: search, play the audio through
-// mpv, keep going into YouTube's Mix, and control it with keys or the mouse.
+// mpv, keep going into YouTube's Mix, show the lyrics, and control it with
+// keys or the mouse.
 // It needs yt-dlp and mpv in PATH.
 package main
 
@@ -42,14 +43,9 @@ func search(query string) ([]result, error) {
 
 // ytList lists up to 50 videos of a YouTube search, playlist or Mix.
 func ytList(target string) ([]result, error) {
-	out, err := exec.Command("yt-dlp", "--flat-playlist", "-I", ":50",
-		"--print", "%(id)s\t%(duration_string|live)s\t%(channel,uploader|)s\t%(title)s", target).Output()
+	out, err := ytdlp("--flat-playlist", "-I", ":50",
+		"--print", "%(id)s\t%(duration_string|live)s\t%(channel,uploader|)s\t%(title)s", target)
 	if err != nil {
-		var exit *exec.ExitError
-		if errors.As(err, &exit) && len(exit.Stderr) > 0 {
-			lines := strings.Split(strings.TrimSpace(string(exit.Stderr)), "\n")
-			return nil, errors.New(lines[len(lines)-1])
-		}
 		return nil, err
 	}
 	var results []result
@@ -59,6 +55,18 @@ func ytList(target string) ([]result, error) {
 		}
 	}
 	return results, nil
+}
+
+// ytdlp runs yt-dlp and returns its output; when it fails, the error is the
+// last line it printed, which says why.
+func ytdlp(args ...string) ([]byte, error) {
+	out, err := exec.Command("yt-dlp", args...).Output()
+	var exit *exec.ExitError
+	if errors.As(err, &exit) && len(exit.Stderr) > 0 {
+		lines := strings.Split(strings.TrimSpace(string(exit.Stderr)), "\n")
+		return nil, errors.New(lines[len(lines)-1])
+	}
+	return out, err
 }
 
 // videoID matches the 11-character id in the usual YouTube URL forms.

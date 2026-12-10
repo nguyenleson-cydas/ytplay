@@ -67,6 +67,10 @@ type model struct {
 	seen      map[string]bool // video ids queued this session, so refills only add new songs
 	refilling bool
 
+	showLyrics bool               // the lyrics of the song playing replace the list until l or esc
+	lyrics     map[string]*lyrics // by video id; nil while they load
+	lyricTop   int                // first line on screen of lyrics that are not timed
+
 	query     string
 	results   []result
 	cursor    int
@@ -90,7 +94,7 @@ func newModel(p *player, arg string) model {
 	in := textinput.New()
 	in.Prompt = "Search: "
 	in.Placeholder = "song, artist or YouTube link"
-	return model{p: p, arg: arg, input: in, width: 80, height: 24, idle: true, seen: map[string]bool{},
+	return model{p: p, arg: arg, input: in, width: 80, height: 24, idle: true, seen: map[string]bool{}, lyrics: map[string]*lyrics{},
 		spin: spinner.New(spinner.WithSpinner(spinner.MiniDot), spinner.WithStyle(accent))}
 }
 
@@ -148,7 +152,7 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		case "property-change":
 			m.setProp(msg.Name, msg.Data)
 			if msg.Name == "playlist" {
-				return m, tea.Batch(m.p.next(), m.refill())
+				return m, tea.Batch(m.p.next(), m.refill(), m.fetchLyrics())
 			}
 		case "start-file":
 			m.loading, m.playErr, m.pos, m.dur = true, "", 0, 0
@@ -164,6 +168,9 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 		}
 		return m, m.p.next()
+
+	case lyricsDone:
+		m.lyrics[msg.id] = &msg.l
 
 	case refillDone: // on error, the next song change tries again
 		m.refilling = false
@@ -244,7 +251,7 @@ func (m *model) setProp(name string, data json.RawMessage) {
 		json.Unmarshal(data, &m.queue)
 		for i, it := range m.queue {
 			if it.Current && it.ID != m.playingID { // a new song started: keep it in view
-				m.playingID, m.qcursor = it.ID, i
+				m.playingID, m.qcursor, m.lyricTop = it.ID, i, 0
 			}
 		}
 		m.qcursor = min(m.qcursor, max(len(m.queue)-1, 0))
@@ -276,15 +283,27 @@ func (m model) key(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		m.input, cmd = m.input.Update(msg)
 		return m, cmd
 	}
+	if m.showLyrics {
+		switch k {
+		case "l", "esc":
+			m.showLyrics = false
+			return m, nil
+		case "enter", "d", "backspace", "delete", "shift+up", "K", "shift+down", "J":
+			return m, nil // the list they act on is hidden
+		}
+	}
 	switch k {
 	case "q":
 		return m, tea.Quit
+	case "l":
+		m.showLyrics = true
+		return m, m.fetchLyrics()
 	case "/": // new search
-		m.showQueue = false
+		m.showQueue, m.showLyrics = false, false
 		m.input.Reset()
 		return m, m.input.Focus()
 	case "tab": // edit the last search
-		m.showQueue = false
+		m.showQueue, m.showLyrics = false, false
 		m.input.CursorEnd()
 		return m, m.input.Focus()
 	case "esc":
@@ -338,9 +357,9 @@ func (m model) click(mo tea.Mouse) (tea.Model, tea.Cmd) {
 	case mo.Y == barRow && mo.X < x0: // play/pause icon and time
 		m.p.send("cycle", "pause")
 	case mo.Y == headerRow: // the search box, or the queue title: open the search
-		m.showQueue = false
+		m.showQueue, m.showLyrics = false, false
 		return m, m.input.Focus()
-	case mo.Y >= listRow && mo.Y < listRow+m.listRows():
+	case mo.Y >= listRow && mo.Y < listRow+m.listRows() && !m.showLyrics:
 		n, cursor := m.listLen()
 		i := m.listOffset(n, cursor) + mo.Y - listRow
 		switch {
@@ -390,6 +409,14 @@ func (m *model) refill() tea.Cmd {
 
 // move moves the cursor of the list on screen.
 func (m model) move(d int) model {
+	if m.showLyrics {
+		n := 0
+		if l := m.lyrics[m.playingVideo()]; l != nil {
+			n = len(l.lines)
+		}
+		m.lyricTop = min(max(m.lyricTop+d, 0), max(n-m.listRows(), 0))
+		return m
+	}
 	if m.showQueue {
 		m.qcursor = min(max(m.qcursor+d, 0), max(len(m.queue)-1, 0))
 	} else {
@@ -489,7 +516,9 @@ func (m model) View() tea.View {
 	var header string
 	var rows []string
 	n, cursor := m.listLen()
-	if m.showQueue {
+	if m.showLyrics {
+		header, rows = m.lyricsView()
+	} else if m.showQueue {
 		header = strong.Render("Up next") + faint.Render(fmt.Sprintf(" · %d songs · / to search", len(m.queue)))
 		if m.refilling {
 			header += " " + m.spin.View() + faint.Render(" finding more songs…")
@@ -517,8 +546,13 @@ func (m model) View() tea.View {
 	}
 	rows = append(rows, make([]string, max(m.listRows()-len(rows), 0))...)
 
-	help := "↑↓ pick · ⏎ play · ⇧↑↓ move · d remove · space pause · ←→ seek · n/p skip · / search · q quit"
+	help := "↑↓ pick · ⏎ play · ⇧↑↓ move · d remove · l lyrics · space pause · ←→ seek · n/p skip · / search · q quit"
 	switch {
+	case m.showLyrics:
+		help = "l back · space pause · ←→ seek · n/p skip · / search · q quit"
+		if l := m.lyrics[m.playingVideo()]; l != nil && len(l.lines) > 0 && l.lines[0].at < 0 {
+			help = "↑↓ scroll · " + help // timed lyrics scroll themselves
+		}
 	case m.input.Focused():
 		help = "enter search · esc cancel · ctrl+c quit"
 	case !m.showQueue:
@@ -571,4 +605,67 @@ func (m model) listRow(i int, cur bool) string {
 		name = strong.Render(name)
 	}
 	return marker + name + "  " + faint.Render(meta)
+}
+
+// playingVideo is the YouTube id of the song playing or loading.
+func (m model) playingVideo() string {
+	for _, it := range m.queue {
+		if id := videoID.FindStringSubmatch(it.Filename); it.Current && id != nil {
+			return id[1]
+		}
+	}
+	return ""
+}
+
+// fetchLyrics looks up the lyrics of the song playing while they are on
+// screen, once per song unless the lookup failed.
+func (m model) fetchLyrics() tea.Cmd {
+	id := m.playingVideo()
+	if l, ok := m.lyrics[id]; !m.showLyrics || id == "" || ok && (l == nil || l.err == nil) {
+		return nil
+	}
+	m.lyrics[id] = nil
+	return func() tea.Msg { return lyricsDone{id, findLyrics(id)} }
+}
+
+// lyricsView renders the lyrics of the song playing. Timed lyrics follow the
+// song with the line being sung lit; the others scroll with ↑↓.
+func (m model) lyricsView() (header string, rows []string) {
+	header = strong.Render("Lyrics")
+	id := m.playingVideo()
+	l := m.lyrics[id]
+	switch {
+	case id == "":
+		return header, []string{faint.Render("Play a song to see its lyrics.")}
+	case l == nil:
+		return header, []string{m.spin.View() + faint.Render(" Looking for the lyrics…")}
+	case l.err != nil:
+		return header, []string{errorS.Render("Could not get the lyrics: " + l.err.Error())}
+	case len(l.lines) == 0:
+		return header, []string{faint.Render("No lyrics found for this song.")}
+	}
+	header += faint.Render(" · from " + l.source + " · l back to the list")
+	cur, top := -1, m.lyricTop
+	if l.lines[0].at >= 0 {
+		for i, ln := range l.lines {
+			if ln.at <= m.shownPos() {
+				cur = i
+			}
+		}
+		top = m.listOffset(len(l.lines), cur)
+	}
+	for i := top; i < min(len(l.lines), top+m.listRows()); i++ {
+		text := ansi.Truncate(l.lines[i].text, m.width-4, "…")
+		if text == "" {
+			text = "♪"
+		}
+		switch {
+		case cur >= 0 && l.lines[i].at == l.lines[cur].at: // a cue can span several lines
+			text = accent.Bold(true).Render(text)
+		case i < cur:
+			text = faint.Render(text)
+		}
+		rows = append(rows, "  "+text)
+	}
+	return header, rows
 }

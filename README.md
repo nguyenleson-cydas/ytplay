@@ -34,6 +34,7 @@ ytplay https://youtu.be/jNQXAC9IVRw  # play a link
 | `n` `p` | next or previous song |
 | `Shift+↑` `Shift+↓` or `K` `J` | move a song in the queue |
 | `d` | remove a song from the queue |
+| `l` | show the lyrics, `l` again to go back |
 | `/` | search again, the music keeps playing |
 | `Tab` | edit the last search |
 | `Esc` | back to the queue |
@@ -41,6 +42,9 @@ ytplay https://youtu.be/jNQXAC9IVRw  # play a link
 
 The mouse works too: click a song to play it, click or drag the progress bar to seek,
 scroll the list. On macOS the song also shows in Now Playing, with its artwork and controls.
+
+Lyrics come from the video's own subtitles or from [LRCLIB](https://lrclib.net). When
+they are timed to the song, the line being sung lights up.
 
 ## Development
 

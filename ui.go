@@ -84,7 +84,8 @@ type model struct {
 	idle            bool
 	plPos, plCount  int
 	playErr         string
-	pending         string // title of the picked song while it loads; mpv only knows its URL then
+	errPos          float64 // where playErr appeared: the song playing on past it shows it was not fatal
+	pending         string  // title of the picked song while it loads; mpv only knows its URL then
 
 	dragging bool
 	dragFrac float64
@@ -151,6 +152,9 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		switch msg.Event {
 		case "property-change":
 			m.setProp(msg.Name, msg.Data)
+			if m.playErr != "" && m.pos > m.errPos+3 { // e.g. mpv losing the headphones it played on
+				m.playErr = ""
+			}
 			if msg.Name == "playlist" {
 				return m, tea.Batch(m.p.next(), m.refill(), m.fetchLyrics())
 			}
@@ -164,7 +168,7 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 		case "log-message":
 			if m.playErr == "" { // the first error is the cause, later ones are fallout
-				m.playErr = strings.TrimSpace(msg.Text)
+				m.playErr, m.errPos = strings.TrimSpace(msg.Text), m.pos
 			}
 		}
 		return m, m.p.next()

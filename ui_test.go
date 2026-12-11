@@ -192,6 +192,13 @@ func TestPlayerEvents(t *testing.T) {
 	if m.title != "A song" || m.pos != 12.5 || m.playErr != "first error" {
 		t.Errorf("title %q, position %v, error %q", m.title, m.pos, m.playErr)
 	}
+	if m, _ = update(m, prop("time-pos", `15`)); m.playErr == "" {
+		t.Error("the error went away before the song played on")
+	}
+	if m, _ = update(m, prop("time-pos", `15.6`)); m.playErr != "" {
+		t.Error("an error the song played on past stays on screen")
+	}
+	m, _ = update(m, mpvMsg{Event: "log-message", Text: "another error"})
 	m, _ = update(m, prop("media-title", `null`)) // unavailable
 	m, _ = update(m, mpvMsg{Event: "start-file"})
 	if m.title != "" || m.pos != 0 || m.playErr != "" || !m.loading {

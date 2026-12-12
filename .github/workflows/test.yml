@@ -1,10 +1,13 @@
-# Run the tests on every push to main and every pull request.
+# Run the tests on every push to main and every pull request, unless only
+# Markdown files (README, CHANGELOG, todos) changed: the tests do not read them.
 name: test
 
 on:
   push:
     branches: [main]
+    paths-ignore: ["**.md"]
   pull_request:
+    paths-ignore: ["**.md"]
 
 jobs:
   test:

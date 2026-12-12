@@ -5,6 +5,7 @@ import (
 	"net"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -47,8 +48,7 @@ func fakePlayer() (*player, *sentConn) {
 }
 
 const (
-	mixOptions   = `["set_property","ytdl-raw-options",{"parse-metadata":"%(artist,uploader)s:%(artist)s","playlist-items":":50","yes-playlist":""}]`
-	listOptions  = `["set_property","ytdl-raw-options",{"parse-metadata":"%(artist,uploader)s:%(artist)s","yes-playlist":""}]`
+	listOptions  = `["set_property","ytdl-raw-options",{"parse-metadata":"%(artist,uploader)s:%(artist)s","playlist-items":":50","yes-playlist":""}]`
 	unpause      = `["set_property","pause",false]`
 	mixOfAAA     = `["loadfile","https://www.youtube.com/watch?v=aaaaaaaaaaa&list=RDaaaaaaaaaaa","replace"]`
 	playlistLink = "https://www.youtube.com/playlist?list=PL123"
@@ -57,10 +57,10 @@ const (
 func TestPlay(t *testing.T) {
 	for url, want := range map[string][]string{
 		// A song plays on into its Mix, capped at 50 songs.
-		"https://www.youtube.com/watch?v=aaaaaaaaaaa": {mixOptions, mixOfAAA, unpause},
-		"https://youtu.be/aaaaaaaaaaa?si=x":           {mixOptions, mixOfAAA, unpause},
-		// A link with its own list plays that list; only a Mix is capped.
-		"https://www.youtube.com/watch?v=aaaaaaaaaaa&list=RDaaaaaaaaaaa": {mixOptions, mixOfAAA, unpause},
+		"https://www.youtube.com/watch?v=aaaaaaaaaaa": {listOptions, mixOfAAA, unpause},
+		"https://youtu.be/aaaaaaaaaaa?si=x":           {listOptions, mixOfAAA, unpause},
+		// A link with its own list plays that list, from its first 50 songs.
+		"https://www.youtube.com/watch?v=aaaaaaaaaaa&list=RDaaaaaaaaaaa": {listOptions, mixOfAAA, unpause},
 		playlistLink: {listOptions, `["loadfile","` + playlistLink + `","replace"]`, unpause},
 	} {
 		p, sent := fakePlayer()
@@ -117,8 +117,41 @@ func TestRealMpv(t *testing.T) {
 			t.Fatal("mpv did not report that it is idle")
 		}
 	}
-	p.close()
-	if _, err := os.Stat(p.sock); !os.IsNotExist(err) {
-		t.Errorf("the socket is still there: %v", err)
+	p.conn.Close() // as when ytplay is killed
+	done := make(chan error, 1)
+	go func() { done <- p.cmd.Wait() }()
+	select {
+	case err := <-done: // it may log a broken pipe: the closed end it was writing to
+		if err != nil {
+			t.Errorf("mpv ended with %v and printed %q", err, p.out.String())
+		}
+	case <-time.After(10 * time.Second):
+		p.cmd.Process.Kill()
+		t.Error("mpv kept running after ytplay's end of the connection closed")
+	}
+}
+
+// TestMpvSaysWhyItStopped stands in a failing mpv: ytplay reports what it printed, or how it ended.
+func TestMpvSaysWhyItStopped(t *testing.T) {
+	for script, want := range map[string]string{
+		"echo 'Error parsing option x (option not found)'; exit 1": "Error parsing option x (option not found)",
+		"kill -KILL $$": "signal: killed",
+	} {
+		dir := t.TempDir()
+		t.Setenv("HOME", dir)
+		t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+		if err := os.WriteFile(filepath.Join(dir, "mpv"), []byte("#!/bin/sh\n"+script+"\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		p, err := startPlayer()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if m := p.next()(); m != (mpvExited{}) {
+			t.Errorf("%s: got %+v, want mpvExited", script, m)
+		}
+		if got := p.close(); got != want {
+			t.Errorf("%s: close() = %q, want %q", script, got, want)
+		}
 	}
 }

@@ -28,6 +28,7 @@ installs them with Homebrew if you have it, otherwise install them with your pac
 ytplay                               # open, then search
 ytplay son tung                      # search right away
 ytplay https://youtu.be/jNQXAC9IVRw  # play a link
+ytplay --version                     # print the version
 ```
 
 | Key | Action |
@@ -43,6 +44,7 @@ ytplay https://youtu.be/jNQXAC9IVRw  # play a link
 | `/` | search again, the music keeps playing |
 | `Tab` | edit the last search |
 | `Esc` | back to the queue |
+| `?` | show these keys |
 | `q` | quit |
 
 The mouse works too: click a song to play it, click or drag the progress bar to seek,

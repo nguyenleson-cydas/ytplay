@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"strings"
+	"time"
 
 	"charm.land/bubbles/v2/spinner"
 	"charm.land/bubbles/v2/textinput"
@@ -20,6 +21,22 @@ var (
 	box    = lipgloss.NewStyle().Border(lipgloss.RoundedBorder()).
 		BorderForeground(lipgloss.Color("8")).Padding(0, 1)
 )
+
+// keys are the keys that ? lists, as in the README.
+var keys = [][2]string{
+	{"↑↓  k j", "pick a song"},
+	{"enter", "play it"},
+	{"space", "pause or resume"},
+	{"←→", "seek 5 seconds"},
+	{"n p", "next or previous song"},
+	{"⇧↑ ⇧↓  K J", "move a song in the queue"},
+	{"d", "remove a song from the queue"},
+	{"l", "show the lyrics, l again to go back"},
+	{"/", "search again, the music keeps playing"},
+	{"tab", "edit the last search"},
+	{"esc", "back to the queue"},
+	{"q", "quit"},
+}
 
 // Screen rows the mouse handler needs. View draws: the player box (rows 0-5,
 // bar on its 4th line), a blank row, the header row (search box or queue
@@ -43,7 +60,11 @@ type queueItem struct {
 type refillDone struct {
 	results []result
 	err     error
+	list    string // the playlist they come from, "" for a Mix
 }
+
+// refillAgain retries a refill that failed.
+type refillAgain struct{}
 
 type searchDone struct {
 	query   string
@@ -66,6 +87,10 @@ type model struct {
 	playingID int             // queue entry that last started, so the cursor follows new songs only
 	seen      map[string]bool // video ids queued this session, so refills only add new songs
 	refilling bool
+	list      string // the playlist link playing, whose songs from listNext on are not queued yet
+	listNext  int
+
+	showKeys bool // the list of keys replaces the list until a key is pressed
 
 	showLyrics bool               // the lyrics of the song playing replace the list until l or esc
 	lyrics     map[string]*lyrics // by video id; nil while they load
@@ -95,6 +120,13 @@ func newModel(p *player, arg string) model {
 	in := textinput.New()
 	in.Prompt = "Search: "
 	in.Placeholder = "song, artist or YouTube link"
+	// The terminal theme's colors, as in the rest of ytplay; the defaults, made
+	// for a dark background, draw the prompt and cursor light gray on a light one.
+	in.SetStyles(textinput.Styles{
+		Focused: textinput.StyleState{Placeholder: faint},
+		Blurred: textinput.StyleState{Placeholder: faint, Text: faint},
+		Cursor:  textinput.CursorStyle{Color: lipgloss.NoColor{}, Shape: tea.CursorBlock, Blink: true},
+	})
 	return model{p: p, arg: arg, input: in, width: 80, height: 24, idle: true, seen: map[string]bool{}, lyrics: map[string]*lyrics{},
 		spin: spinner.New(spinner.WithSpinner(spinner.MiniDot), spinner.WithStyle(accent))}
 }
@@ -111,6 +143,10 @@ func (m model) submit(q string) (model, tea.Cmd) {
 	}
 	m.input.Blur()
 	if isURL(q) {
+		m.list, m.listNext = "", 51
+		if strings.Contains(q, "list=") && !strings.Contains(q, "list=RD") { // a Mix goes on by itself
+			m.list = q
+		}
 		m.p.play(q)
 		m.showQueue = true
 		return m, nil
@@ -176,8 +212,22 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case lyricsDone:
 		m.lyrics[msg.id] = &msg.l
 
-	case refillDone: // on error, the next song change tries again
+	case refillDone:
 		m.refilling = false
+		switch {
+		case msg.list != m.list: // another link started while these songs loaded
+			return m, nil
+		case msg.err != nil: // try again: the music stops when the queue runs out
+			return m, tea.Tick(30*time.Second, func(time.Time) tea.Msg { return refillAgain{} })
+		case m.list != "" && len(msg.results) == 0: // the playlist is over: go on into a Mix
+			m.list = ""
+			cmd := m.refill()
+			return m, cmd
+		case m.list != "": // the playlist's own songs, repeats included
+			m.listNext += 50
+			m.p.appendSongs(msg.results)
+			return m, nil
+		}
 		var fresh []result
 		for _, r := range msg.results {
 			if !m.seen[r.id] {
@@ -188,6 +238,10 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if len(fresh) > 0 {
 			m.p.appendSongs(fresh)
 		}
+
+	case refillAgain:
+		cmd := m.refill()
+		return m, cmd
 
 	case mpvExited:
 		m.fatal = "mpv stopped unexpectedly"
@@ -287,6 +341,12 @@ func (m model) key(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		m.input, cmd = m.input.Update(msg)
 		return m, cmd
 	}
+	if m.showKeys { // any key closes the list of keys; q still quits
+		m.showKeys = false
+		if k != "q" {
+			return m, nil
+		}
+	}
 	if m.showLyrics {
 		switch k {
 		case "l", "esc":
@@ -299,6 +359,8 @@ func (m model) key(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	switch k {
 	case "q":
 		return m, tea.Quit
+	case "?":
+		m.showKeys = true
 	case "l":
 		m.showLyrics = true
 		return m, m.fetchLyrics()
@@ -361,9 +423,9 @@ func (m model) click(mo tea.Mouse) (tea.Model, tea.Cmd) {
 	case mo.Y == barRow && mo.X < x0: // play/pause icon and time
 		m.p.send("cycle", "pause")
 	case mo.Y == headerRow: // the search box, or the queue title: open the search
-		m.showQueue, m.showLyrics = false, false
+		m.showQueue, m.showLyrics, m.showKeys = false, false, false
 		return m, m.input.Focus()
-	case mo.Y >= listRow && mo.Y < listRow+m.listRows() && !m.showLyrics:
+	case mo.Y >= listRow && mo.Y < listRow+m.listRows() && !m.showLyrics && !m.showKeys:
 		n, cursor := m.listLen()
 		i := m.listOffset(n, cursor) + mo.Y - listRow
 		switch {
@@ -379,13 +441,14 @@ func (m model) click(mo tea.Mouse) (tea.Model, tea.Cmd) {
 }
 
 func (m model) playResult(i int) model {
-	m.cursor, m.pending, m.showQueue = i, m.results[i].title, true
+	m.cursor, m.pending, m.showQueue, m.list = i, m.results[i].title, true, ""
 	m.p.play(watchURL(m.results[i].id))
 	return m
 }
 
-// refill fetches the Mix of the last queued song when at most 5 songs are
-// left, so the music goes on like YouTube's autoplay.
+// refill fetches the next 50 songs of the playlist playing, or else the Mix of
+// the last queued song, when at most 5 songs are left, so the music goes on
+// like YouTube's autoplay.
 func (m *model) refill() tea.Cmd {
 	cur := -1
 	for i, it := range m.queue {
@@ -401,13 +464,19 @@ func (m *model) refill() tea.Cmd {
 	}
 	last := m.queue[len(m.queue)-1].Filename
 	id := videoID.FindStringSubmatch(last)
-	if id == nil || strings.Contains(last, "list=") { // the Mix link mpv is still expanding
+	if id == nil || strings.Contains(last, "list=") { // the list link mpv is still expanding
 		return nil
 	}
 	m.refilling = true
+	if list, from := m.list, m.listNext; list != "" { // the rest of the playlist comes first
+		return func() tea.Msg {
+			r, err := ytList(list, fmt.Sprintf("%d:%d", from, from+49))
+			return refillDone{r, err, list}
+		}
+	}
 	return func() tea.Msg {
-		r, err := ytList(watchURL(id[1]) + "&list=RD" + id[1])
-		return refillDone{r, err}
+		r, err := ytList(watchURL(id[1])+"&list=RD"+id[1], ":50")
+		return refillDone{r, err, ""}
 	}
 }
 
@@ -520,7 +589,12 @@ func (m model) View() tea.View {
 	var header string
 	var rows []string
 	n, cursor := m.listLen()
-	if m.showLyrics {
+	if m.showKeys {
+		header = strong.Render("Keys")
+		for _, k := range keys[:min(len(keys), m.listRows())] {
+			rows = append(rows, "  "+strong.Render(fmt.Sprintf("%-12s", k[0]))+k[1])
+		}
+	} else if m.showLyrics {
 		header, rows = m.lyricsView()
 	} else if m.showQueue {
 		header = strong.Render("Up next") + faint.Render(fmt.Sprintf(" · %d songs · / to search", len(m.queue)))
@@ -555,17 +629,20 @@ func (m model) View() tea.View {
 		rows[i] = ansi.Truncate(r, m.width-2, "…")
 	}
 
-	help := "↑↓ pick · ⏎ play · ⇧↑↓ move · d remove · l lyrics · space pause · ←→ seek · n/p skip · / search · q quit"
+	// Every help row fits 80 columns; ? lists the rest of the keys.
+	help := "↑↓ pick · ⏎ play · space pause · l lyrics · / search · ? keys · q quit"
 	switch {
+	case m.showKeys:
+		help = "any key to go back · q quit"
 	case m.showLyrics:
-		help = "l back · space pause · ←→ seek · n/p skip · / search · q quit"
+		help = "l back · space pause · ←→ seek · n/p skip · ? keys · q quit"
 		if l := m.lyrics[m.playingVideo()]; l != nil && len(l.lines) > 0 && l.lines[0].at < 0 {
 			help = "↑↓ scroll · " + help // timed lyrics scroll themselves
 		}
 	case m.input.Focused():
 		help = "enter search · esc cancel · ctrl+c quit"
 	case !m.showQueue:
-		help = "↑↓ pick · enter play · / new search · tab edit search · esc back to the queue · q quit"
+		help = "↑↓ pick · enter play · tab edit search · esc back to queue · ? keys · q quit"
 	}
 	b.WriteString("\n\n " + header + "\n\n " + strings.Join(rows, "\n ") + "\n\n" +
 		faint.Render(" "+ansi.Truncate(help, m.width-2, "…")))

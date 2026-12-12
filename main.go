@@ -10,22 +10,50 @@ import (
 	"os"
 	"os/exec"
 	"regexp"
+	"runtime/debug"
 	"strings"
 
 	tea "charm.land/bubbletea/v2"
 )
 
+const usage = `Usage:
+  ytplay                 open, then search
+  ytplay <words>         search YouTube right away
+  ytplay <YouTube link>  play a song or a playlist
+  ytplay --version       print the version
+
+In ytplay, press ? to see the keys.`
+
 func main() {
+	if len(os.Args) == 2 {
+		switch os.Args[1] {
+		case "-h", "--help":
+			fmt.Println(usage)
+			return
+		case "-v", "--version":
+			info, _ := debug.ReadBuildInfo()
+			fmt.Println("ytplay", info.Main.Version)
+			return
+		}
+	}
+	for _, dep := range []string{"mpv", "yt-dlp"} {
+		if _, err := exec.LookPath(dep); err != nil {
+			fail(fmt.Errorf("%s is not installed: install it with `brew install %s` or your package manager", dep, dep))
+		}
+	}
 	p, err := startPlayer()
 	if err != nil {
 		fail(err)
 	}
 	final, err := tea.NewProgram(newModel(p, strings.Join(os.Args[1:], " "))).Run()
-	p.close()
+	mpvSaid := p.close()
 	if err != nil {
 		fail(err)
 	}
 	if m, ok := final.(model); ok && m.fatal != "" {
+		if mpvSaid != "" {
+			m.fatal += ": " + mpvSaid
+		}
 		fail(errors.New(m.fatal))
 	}
 }
@@ -34,16 +62,17 @@ type result struct{ id, duration, channel, title string }
 
 // search returns the top 10 YouTube results for query.
 func search(query string) ([]result, error) {
-	results, err := ytList("ytsearch10:" + query)
+	results, err := ytList("ytsearch10:"+query, ":50")
 	if err == nil && len(results) == 0 {
 		err = fmt.Errorf("no results for %q", query)
 	}
 	return results, err
 }
 
-// ytList lists up to 50 videos of a YouTube search, playlist or Mix.
-func ytList(target string) ([]result, error) {
-	out, err := ytdlp("--flat-playlist", "-I", ":50",
+// ytList lists the videos of a YouTube search, playlist or Mix in the range
+// items, such as ":50" or "51:100"; a range past the end of the list has none.
+func ytList(target, items string) ([]result, error) {
+	out, err := ytdlp("--flat-playlist", "-I", items,
 		"--print", "%(id)s\t%(duration_string|live)s\t%(channel,uploader|)s\t%(title)s", target)
 	if err != nil {
 		return nil, err

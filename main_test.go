@@ -55,7 +55,7 @@ func TestVideoID(t *testing.T) {
 
 func TestYtList(t *testing.T) {
 	args := fakeYtdlp(t, "aaaaaaaaaaa\t3:45\tSinger \tA song\twith a tab\nnot a result\nbbbbbbbbbbb\tlive\t\tLive radio\n", "", 0)
-	got, err := ytList("https://www.youtube.com/watch?v=aaaaaaaaaaa&list=RDaaaaaaaaaaa")
+	got, err := ytList("https://www.youtube.com/watch?v=aaaaaaaaaaa&list=RDaaaaaaaaaaa", ":50")
 	if err != nil {
 		t.Fatal(err)
 	}

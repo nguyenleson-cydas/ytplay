@@ -2,6 +2,7 @@ package main
 
 import (
 	"bufio"
+	"bytes"
 	_ "embed"
 	"encoding/json"
 	"fmt"
@@ -10,7 +11,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
-	"time"
+	"syscall"
 
 	tea "charm.land/bubbletea/v2"
 )
@@ -23,7 +24,7 @@ var mpvScript []byte
 type player struct {
 	cmd    *exec.Cmd
 	conn   net.Conn
-	sock   string
+	out    bytes.Buffer // what mpv prints: its errors, which say why it stopped
 	events chan mpvMsg
 }
 
@@ -55,23 +56,32 @@ func startPlayer() (*player, error) {
 	if err := os.WriteFile(script, mpvScript, 0o644); err != nil {
 		return nil, err
 	}
-	sock := filepath.Join(os.TempDir(), fmt.Sprintf("ytplay-%d.sock", os.Getpid()))
-	cmd := exec.Command("mpv", "--idle=yes", "--no-terminal", "--no-video",
-		"--input-ipc-server="+sock, "--script="+script,
-		"--script-opts=ytdl_hook-all_formats=no") // load only the chosen audio stream
-	if err := cmd.Start(); err != nil {
+	// mpv quits when its end of this connection closes, so it never outlives
+	// ytplay, even a ytplay that was killed.
+	fds, err := syscall.Socketpair(syscall.AF_UNIX, syscall.SOCK_STREAM, 0)
+	if err != nil {
 		return nil, err
 	}
-	p := &player{cmd: cmd, sock: sock, events: make(chan mpvMsg, 64)}
-	for i := 0; ; i++ { // mpv opens the socket a moment after it starts
-		if p.conn, err = net.Dial("unix", sock); err == nil {
-			break
-		}
-		if i == 100 {
-			cmd.Process.Kill()
-			return nil, fmt.Errorf("mpv did not open its control socket: %w", err)
-		}
-		time.Sleep(20 * time.Millisecond)
+	syscall.CloseOnExec(fds[0]) // or mpv inherits ours too, and never sees it close
+	syscall.CloseOnExec(fds[1]) // ExtraFiles still passes it, as fd 3
+	ours, theirs := os.NewFile(uintptr(fds[0]), "mpv"), os.NewFile(uintptr(fds[1]), "mpv")
+	defer ours.Close()   // conn holds its own copy
+	defer theirs.Close() // mpv holds its own copy; ours would hide mpv closing it
+	conn, err := net.FileConn(ours)
+	if err != nil {
+		return nil, err
+	}
+	p := &player{conn: conn, events: make(chan mpvMsg, 64)}
+	p.cmd = exec.Command("mpv", "--idle=yes", "--no-video", "--msg-level=all=error",
+		"--input-ipc-client=fd://3", "--script="+script,
+		"--script-opts=ytdl_hook-all_formats=no") // load only the chosen audio stream
+	p.cmd.ExtraFiles = []*os.File{theirs}
+	p.cmd.Stdout, p.cmd.Stderr = &p.out, &p.out
+	// Its own session has no terminal: mpv opens /dev/tty otherwise, even with no terminal input.
+	p.cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+	if err := p.cmd.Start(); err != nil {
+		conn.Close()
+		return nil, err
 	}
 	go p.read()
 	for i, name := range observed {
@@ -120,7 +130,8 @@ func (p *player) play(url string) {
 		url = watchURL(m[1]) + "&list=RD" + m[1]
 	}
 	// A Mix never ends: uncapped, yt-dlp pages through ~700 songs (~30 s) before anything plays.
-	if strings.Contains(url, "list=RD") {
+	// A long playlist is as slow (4774 songs: 32 s), so lists start with 50 songs; refill adds the rest.
+	if strings.Contains(url, "list=") {
 		opts["playlist-items"] = ":50"
 	}
 	p.send("set_property", "ytdl-raw-options", opts)
@@ -144,8 +155,12 @@ func (p *player) playIndex(i int) {
 	p.send("set_property", "pause", false)
 }
 
-func (p *player) close() {
+// close quits mpv and returns what it printed, or how it ended when it printed nothing.
+func (p *player) close() string {
 	p.send("quit")
-	p.cmd.Wait()
-	os.Remove(p.sock)
+	err := p.cmd.Wait()
+	if out := strings.TrimSpace(p.out.String()); out != "" || err == nil {
+		return out
+	}
+	return err.Error()
 }

@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
 
@@ -106,6 +107,11 @@ func TestQueueKeys(t *testing.T) {
 		t.Error("l did not go back to the queue")
 	}
 
+	if m, _ = press(t, m, "?", "d"); m.showKeys {
+		t.Error("a key did not close the list of keys")
+	}
+	sent.wantSent(t) // the key only closed the list
+
 	m.showQueue = false
 	press(t, m, "d")
 	sent.wantSent(t) // no queue on screen to remove from
@@ -126,7 +132,7 @@ func TestSearchThenPlay(t *testing.T) {
 		t.Error("a search that finished late replaced the results")
 	}
 	m, _ = press(t, m, "j", "enter")
-	sent.wantSent(t, mixOptions, `["loadfile","https://www.youtube.com/watch?v=bbbbbbbbbbb&list=RDbbbbbbbbbbb","replace"]`, unpause)
+	sent.wantSent(t, listOptions, `["loadfile","https://www.youtube.com/watch?v=bbbbbbbbbbb&list=RDbbbbbbbbbbb","replace"]`, unpause)
 	if !m.showQueue || m.pending != "Second" {
 		t.Errorf("after the pick: queue shown %v, title while loading %q", m.showQueue, m.pending)
 	}
@@ -148,7 +154,7 @@ func TestSearchThenPlay(t *testing.T) {
 func TestStartWithLink(t *testing.T) {
 	p, sent := fakePlayer()
 	m, _ := update(newModel(p, "https://youtu.be/aaaaaaaaaaa"), startMsg{})
-	sent.wantSent(t, mixOptions, mixOfAAA, unpause)
+	sent.wantSent(t, listOptions, mixOfAAA, unpause)
 	if !m.showQueue || m.input.Value() != "" {
 		t.Errorf("queue shown %v, search box %q", m.showQueue, m.input.Value())
 	}
@@ -178,6 +184,51 @@ func TestRefill(t *testing.T) {
 	if m.refill() != nil {
 		t.Error("refilled while mpv is still expanding a Mix")
 	}
+}
+
+func TestRefillRetries(t *testing.T) {
+	m, _ := queued(10, 4)
+	m.setProp("playlist", playlist(10, 9).Data) // the last song
+	fakeYtdlp(t, "", "ERROR: offline\n", 1)
+	cmd := m.refill()
+	m, retry := update(m, cmd())
+	if retry == nil || m.refilling {
+		t.Fatal("a failed refill is not tried again")
+	}
+	if m, cmd = update(m, refillAgain{}); cmd == nil || !m.refilling {
+		t.Error("the retry did not refill")
+	}
+}
+
+// TestRefillPlaylist: a playlist link goes on 50 songs at a time, then into a Mix.
+func TestRefillPlaylist(t *testing.T) {
+	p, sent := fakePlayer()
+	m, _ := update(newModel(p, playlistLink), startMsg{})
+	sent.wantSent(t, listOptions, `["loadfile","`+playlistLink+`","replace"]`, unpause)
+	m.setProp("playlist", playlist(50, 46).Data)
+
+	args := fakeYtdlp(t, id(0)+"\t3:00\tSinger\tSong 0 again\n", "", 0)
+	cmd := m.refill()
+	m, _ = update(m, cmd())
+	if a := args(); !slices.Contains(a, "51:100") || a[len(a)-1] != playlistLink {
+		t.Errorf("refilled with %q, want songs 51 to 100 of the playlist", a)
+	}
+	sent.wantSent(t, `["loadlist","memory://#EXTM3U\n#EXTINF:0,Song 0 again\n`+watchURL(id(0))+`\n","append"]`) // repeats stay
+
+	args = fakeYtdlp(t, "", "", 0) // the playlist is over
+	cmd = m.refill()
+	m, cmd = update(m, cmd())
+	if a := args(); !slices.Contains(a, "101:150") || m.list != "" || cmd == nil {
+		t.Fatalf("after songs %q: playlist %q, refill %v; want the Mix next", a, m.list, cmd != nil)
+	}
+	cmd()
+	if a := args(); a[len(a)-1] != watchURL(id(49))+"&list=RD"+id(49) {
+		t.Errorf("refilled from %q, want the Mix of the last song", a)
+	}
+
+	m.list = "https://www.youtube.com/playlist?list=PL456"
+	m, _ = update(m, refillDone{results: []result{{id: "zzzzzzzzzzz"}}, list: playlistLink})
+	sent.wantSent(t) // the songs of a playlist no longer playing
 }
 
 func TestPlayerEvents(t *testing.T) {
@@ -334,6 +385,7 @@ func TestViewLayout(t *testing.T) {
 		"lyrics":  func(m model) model { m.showLyrics = true; return m },
 		"results": func(m model) model { m.showQueue = false; return m },
 		"search":  func(m model) model { m, _ = press(t, m, "/"); return m },
+		"keys":    func(m model) model { m, _ = press(t, m, "?"); return m },
 	}
 	for _, width := range []int{40, 53, 80, 120} {
 		for name, show := range views {
@@ -346,6 +398,14 @@ func TestViewLayout(t *testing.T) {
 				if ansi.StringWidth(l) > width {
 					t.Errorf("%s at %d columns: line %d is %d wide: %q", name, width, i, ansi.StringWidth(l), ansi.Strip(l))
 				}
+			}
+			for _, code := range []string{"38;5;", "48;5;", "38;2;", "48;2;"} { // 256 colors, true color
+				if strings.Contains(v.View().Content, code) {
+					t.Errorf("%s at %d columns: a color outside the terminal theme's 16: %q", name, width, code)
+				}
+			}
+			if help := lines[len(lines)-1]; width >= 80 && strings.Contains(help, "…") {
+				t.Errorf("%s at %d columns: the help row is cut: %q", name, width, ansi.Strip(help))
 			}
 			if !strings.Contains(lines[barRow], "●") || ansi.Strip(lines[headerRow]) == "" || ansi.Strip(lines[listRow]) == "" {
 				t.Errorf("%s at %d columns: the bar, header or list is not on the rows the mouse expects", name, width)
